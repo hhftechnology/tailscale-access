@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 env:
   GO_VERSION: "1.27.5"
@@ -37,6 +37,8 @@ jobs:
           module="$(go list -m)"
           test "$(sed -n 's/^import: //p' .traefik.yml)" = "$module"
           grep -Fx "      moduleName: $module" readme.md
+      - name: Test automatic release planning
+        run: bash scripts/test-release-plan.sh
       - name: Format, vet, race and coverage
         run: |
           make
@@ -63,3 +65,58 @@ jobs:
           for runtime in v1 v2; do
             TRAEFIK_BIN="$RUNNER_TEMP/traefik" YAEGI_RUNTIME="$runtime" make smoke
           done
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && !github.event.forced
+    needs: verify
+    permissions:
+      contents: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: publish-master-release
+      queue: max
+    env:
+      RELEASE_SERIES: "3.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish only a verified merge to master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          master_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)"
+          if [[ "$master_sha" != "$GITHUB_SHA" ]]; then
+            echo "Superseded by a newer master commit; no release."
+            exit 0
+          fi
+          associated="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")"
+          merged="$(jq -s --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            add // [] | any(
+              .merged_at != null and .merge_commit_sha == $sha and
+              .base.ref == "master" and .base.repo.full_name == $repo
+            )' <<< "$associated")"
+          if [[ "$merged" != true ]]; then
+            echo "No verified PR merge into master for this commit; no release."
+            exit 0
+          fi
+          tag="$(python3 scripts/release-plan.py "$RELEASE_SERIES" "$GITHUB_SHA")"
+          args=()
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "$tag already has a release; no changes."
+              exit 0
+            fi
+            args+=(--verify-tag)
+          fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<'NOTES'
+          Tailscale Access v3 requires a dedicated localhost Tailscale Serve listener and an explicit login allowlist. Keep the listener and origin private. Follow the README before upgrading from v2; old settings and cookies are not accepted.
+          NOTES
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --generate-notes --notes-file "$notes" "${args[@]}"

@@ -96,6 +96,8 @@ This is a breaking change. Remove `testDomain`, browser script/style settings, c
 
 Use Go 1.27.5. Run `make` for format, vet, race and coverage; CI additionally runs pinned lint and vulnerability tools, builds for Linux amd64/arm64, and exercises real Traefik 3.8.2 with both Yaegi runtimes. The smoke tests use a local proxy-hop fixture, not a live tailnet. Validate a live deployment separately with the checks above.
 
-For catalog maintainers: the Go module path, manifest import and installation module name must match, including the major suffix. Do not change the existing v2.0.0 tag. After approval, publish a new matching-major tag, verify it through the Go module proxy, trigger reanalysis by closing the analyzer issue if it is still open, and verify the resulting listing and a fresh remote install. The old catalog entry may need separate coordination with Traefik.
+The single CI workflow publishes after the exact merged PR commit passes CI on `master`. It starts with `v3.0.0` when no stable tag exists in the 3.0 series, then increments the patch for subsequent releases. PR checks, dev pushes, direct master pushes and superseded runs do not publish. A rerun never moves an existing tag. Change `RELEASE_SERIES` deliberately for a new minor or major line; the major must match the Go module suffix.
+
+Catalog publication is separate. Do not change the existing v2.0.0 tag. After the GitHub release, verify the new tag through the public Go module proxy, close the analyzer issue to retrigger discovery if still open, and confirm both the resulting listing and a fresh remote install. The old catalog entry may need separate coordination with Traefik.
 
 For sensitive reports, use [GitHub private vulnerability reporting](https://github.com/hhftechnology/tailscale-access/security/advisories/new) if enabled. Do not file detailed security reports in public issues.
