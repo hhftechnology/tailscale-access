@@ -1,72 +1,65 @@
-name: Main
-
+name: CI
 on:
   push:
-    branches:
-      - master
+    branches: [master, dev]
   pull_request:
+    branches: [master, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  TRAEFIK_VERSION: "3.8.2"
+  TRAEFIK_SHA256: f2e544f0d445b084085cedde63385810ad28713edecbc6f37969bceb7f407b34
 
 jobs:
-
-  main:
-    name: Main Process
+  verify:
+    name: Native Go, security and Traefik
     runs-on: ubuntu-latest
-    env:
-      GO_VERSION: 1.19
-      GOLANGCI_LINT_VERSION: v1.50.0
-      YAEGI_VERSION: v0.14.2
-      CGO_ENABLED: 0
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/go/src/github.com/${{ github.repository }}
-
+    timeout-minutes: 15
     steps:
-
-      # https://github.com/marketplace/actions/setup-go-environment
-      - name: Set up Go ${{ env.GO_VERSION }}
-        uses: actions/setup-go@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: ${{ env.GO_VERSION }}
-
-      # https://github.com/marketplace/actions/checkout
-      - name: Check out code
-        uses: actions/checkout@v2
-        with:
-          path: go/src/github.com/${{ github.repository }}
-          fetch-depth: 0
-
-      # https://github.com/marketplace/actions/cache
-      - name: Cache Go modules
-        uses: actions/cache@v3
-        with:
-          path: ${{ github.workspace }}/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-
-      # https://golangci-lint.run/usage/install#other-ci
-      - name: Install golangci-lint ${{ env.GOLANGCI_LINT_VERSION }}
-        run: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin ${GOLANGCI_LINT_VERSION}
-
-      - name: Install Yaegi ${{ env.YAEGI_VERSION }}
-        run: curl -sfL https://raw.githubusercontent.com/traefik/yaegi/master/install.sh | bash -s -- -b $(go env GOPATH)/bin ${YAEGI_VERSION}
-
-      - name: Setup GOPATH
-        run: go env -w GOPATH=${{ github.workspace }}/go
-
-      - name: Check and get dependencies
+          cache: false
+      - name: Check module and manifest
         run: |
-          go mod tidy
-          git diff --exit-code go.mod
-          # git diff --exit-code go.sum
-          go mod download
-          go mod vendor
-          # git diff --exit-code ./vendor/
-
-      - name: Lint and Tests
-        run: make
-
-      - name: Run tests with Yaegi
-        run: make yaegi_test
-        env:
-          GOPATH: ${{ github.workspace }}/go
+          go mod tidy -diff
+          module="$(go list -m)"
+          test "$(sed -n 's/^import: //p' .traefik.yml)" = "$module"
+          grep -Fx "      moduleName: $module" readme.md
+      - name: Format, vet, race and coverage
+        run: |
+          make
+          go tool cover -func coverage.out
+          awk '/^total:/ {gsub(/%/, "", $3); if ($3+0 >= 90) pass=1} END {exit !pass}' < <(go tool cover -func coverage.out)
+      - uses: golangci/golangci-lint-action@d583c34f0599d37dbac4a198b9c83201be380893 # v9.3.0
+        with:
+          version: v2.16.0
+      - name: Vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Cross-compile for Linux amd64 and arm64
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$RUNNER_TEMP/tailscale-access-$arch.test" .
+          done
+      - name: Traefik routing tests (Yaegi v1 and v2)
+        run: |
+          archive="$RUNNER_TEMP/traefik.tar.gz"
+          curl -fLsS --retry 3 --max-time 120 -o "$archive" "https://github.com/traefik/traefik/releases/download/v${TRAEFIK_VERSION}/traefik_v${TRAEFIK_VERSION}_linux_amd64.tar.gz"
+          echo "${TRAEFIK_SHA256}  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" traefik
+          for runtime in v1 v2; do
+            TRAEFIK_BIN="$RUNNER_TEMP/traefik" YAEGI_RUNTIME="$runtime" make smoke
+          done

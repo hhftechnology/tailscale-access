@@ -1,20 +1,21 @@
-.PHONY: lint test vendor clean
+.PHONY: check fmt vet test lint smoke vuln
 
-export GO111MODULE=on
+check: fmt vet test
 
-default: lint test
+fmt:
+	test -z "$$(gofmt -l *.go)"
+
+vet:
+	go vet ./...
+
+test:
+	go test -race -count=1 -coverprofile=coverage.out ./...
 
 lint:
 	golangci-lint run
 
-test:
-	go test -v -cover ./...
+smoke:
+	bash scripts/traefik-smoke.sh
 
-yaegi_test:
-	yaegi test -v .
-
-vendor:
-	go mod vendor
-
-clean:
-	rm -rf ./vendor
+vuln:
+	govulncheck ./...

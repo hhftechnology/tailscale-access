@@ -1,12 +1,9 @@
-displayName: Tailscale Connectivity Authentication
+displayName: Tailscale Access
 type: middleware
 iconPath: .assets/icon.png
-
-import: github.com/hhftechnology/tailscale-access
-
-summary: Smart Tailscale authentication using real connectivity testing
-
+import: github.com/hhftechnology/tailscale-access/v3
+summary: Restrict a dedicated Tailscale Serve ingress to explicitly allowed logins.
 testData:
-  testDomain: example.ts.net
-  sessionTimeout: 24h
-  allowLocalhost: true
+  serveListener: "127.0.0.1:18080"
+  allowedUsers:
+    - "alice@example.test"

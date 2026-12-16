@@ -1,3 +1,3 @@
-module github.com/hhftechnology/tailscale-access/v2
+module github.com/hhftechnology/tailscale-access/v3
 
-go 1.19
+go 1.27.5
