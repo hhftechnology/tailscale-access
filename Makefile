@@ -3,7 +3,7 @@
 check: fmt vet test
 
 fmt:
-	test -z "$$(gofmt -l *.go)"
+	files=$$(gofmt -l *.go) && test -z "$$files"
 
 vet:
 	go vet ./...

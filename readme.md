@@ -27,20 +27,26 @@ Use the same port in all three places below: Traefik's entrypoint, the middlewar
 entryPoints:
   tailscale-serve:
     address: "127.0.0.1:18080"
-providers:
-  file:
-    filename: "/etc/traefik/tailscale-access.yml"
+    asDefault: false
 experimental:
   localPlugins:
     tailscale-access:
       moduleName: github.com/hhftechnology/tailscale-access/v3
 ```
 
+Before enabling Serve, make sure existing routers cannot attach to the new listener. On a shared Traefik instance, set `asDefault: true` on the existing entrypoints intended for routers without an explicit binding. Leave the Serve entrypoint out of that set. Alternatively, explicitly bind every other router to its intended entrypoints. `asDefault: false` alone does not exclude an entrypoint if none are marked `true`. Check the effective router bindings in the Traefik dashboard or API: only your intended, middleware-protected routers should list `tailscale-serve`.
+
 For a local plugin, place the checked-out, reviewed source at `./plugins-local/src/github.com/hhftechnology/tailscale-access/v3`, relative to Traefik's working directory. See the [Traefik plugin loading docs](https://plugins.traefik.io/install). After a new catalog release has been verified, use `experimental.plugins` (instead of `localPlugins`) with the exact same `moduleName` and the verified release tag as `version`.
 
 ## 2. Add the middleware and private route
 
-Save the following as `/etc/traefik/tailscale-access.yml`. Replace the example logins with the exact login values Tailscale supplies and point the service to your private backend. If Traefik already uses a file-provider directory, place this file there instead.
+Replace the example logins with the exact login values Tailscale supplies and point the service to your private backend. Add the dynamic configuration without replacing your current file provider:
+
+- If `providers.file.filename` is set, keep that filename and merge only the new router, middleware and service entries into the existing file.
+- If `providers.file.directory` is set, keep the directory and add `tailscale-access.yml` there.
+- If you have no file provider, set `providers.file.filename` to `/etc/traefik/tailscale-access.yml` and save the example there.
+
+After reloading the configuration, verify existing routes still work before starting Serve.
 
 ```yaml
 http:

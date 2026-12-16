@@ -30,6 +30,7 @@ func TestConfiguration(t *testing.T) {
 		{"empty", CreateConfig()},
 		{"wildcard address", &Config{ServeListener: ":18080", AllowedUsers: []string{"alice"}}},
 		{"LAN address", &Config{ServeListener: "192.0.2.1:18080", AllowedUsers: []string{"alice"}}},
+		{"bracketed IPv4", &Config{ServeListener: "[127.0.0.1]:18080", AllowedUsers: []string{"alice"}}},
 		{"DNS address", &Config{ServeListener: "localhost:18080", AllowedUsers: []string{"alice"}}},
 		{"IPv6", &Config{ServeListener: "[::1]:18080", AllowedUsers: []string{"alice"}}},
 		{"no port", &Config{ServeListener: "127.0.0.1", AllowedUsers: []string{"alice"}}},

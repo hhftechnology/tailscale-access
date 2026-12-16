@@ -62,6 +62,7 @@ entryPoints:
   serve:
     address: "127.0.0.1:$trusted"
   other:
+    asDefault: true
     address: "127.0.0.1:$other"
 providers:
   file:
@@ -80,6 +81,9 @@ http:
       rule: 'Host(\`fixture.example.test\`)'
       entryPoints: [serve, other]
       middlewares: [tailnet]
+      service: origin
+    existing:
+      rule: 'Host(\`existing.example.test\`)'
       service: origin
     invalid:
       rule: 'Host(\`invalid.example.test\`)'
@@ -131,4 +135,7 @@ expect 403 "$trusted" "${host[@]}" -H 'Tailscale-User-Login: bob@example.test'
 expect 403 "$trusted" "${host[@]}" -H 'Tailscale-User-Login: alice@example.test' -H 'Tailscale-User-Login: bob@example.test'
 expect 403 "$other" "${host[@]}" -H 'Tailscale-User-Login: alice@example.test'
 expect 404 "$trusted" -H 'Host: invalid.example.test'
-printf 'Traefik / Yaegi %s: all six routing checks passed\n' "$runtime"
+expect 200 "$other" -H 'Host: existing.example.test'
+[[ "$(cat body)" == "origin-ok" ]]
+expect 404 "$trusted" -H 'Host: existing.example.test'
+printf 'Traefik / Yaegi %s: all eight routing checks passed\n' "$runtime"

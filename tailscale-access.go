@@ -37,7 +37,7 @@ func New(_ context.Context, next http.Handler, cfg *Config, _ string) (http.Hand
 		return nil, errors.New("missing configuration or downstream handler")
 	}
 	host, port, err := net.SplitHostPort(cfg.ServeListener)
-	if err != nil || host != "127.0.0.1" {
+	if err != nil || host != "127.0.0.1" || cfg.ServeListener != net.JoinHostPort(host, port) {
 		return nil, errors.New("serveListener must be 127.0.0.1 with an explicit TCP port")
 	}
 	portNumber, err := strconv.ParseUint(port, 10, 16)
