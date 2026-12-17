@@ -1,593 +1,285 @@
-# 
-<div align="center" width="100%">
-    <h1> Tailscale Connectivity Authentication Plugin for Traefik v3</h1>
-    <img width="auto" src=".assets/banner.png">
-    <a target="_blank" href="https://GitHub.com/hhftechnology/tailscale-access/graphs/contributors/"><img src="https://img.shields.io/github/contributors/hhftechnology/tailscale-access.svg" /></a><br>
-    <a target="_blank" href="https://GitHub.com/hhftechnology/tailscale-access/commits/"><img src="https://img.shields.io/github/last-commit/hhftechnology/tailscale-access.svg" /></a>
-    <a target="_blank" href="https://GitHub.com/hhftechnology/tailscale-access/issues/"><img src="https://img.shields.io/github/issues/hhftechnology/tailscale-access.svg" /></a>
-    <a target="_blank" href="https://github.com/hhftechnology/tailscale-access/issues?q=is%3Aissue+is%3Aclosed"><img src="https://img.shields.io/github/issues-closed/hhftechnology/tailscale-access.svg" /></a><br>
-        <a target="_blank" href="https://github.com/hhftechnology/tailscale-access/stargazers"><img src="https://img.shields.io/github/stars/hhftechnology/tailscale-access.svg?style=social&label=Star" /></a>
-    <a target="_blank" href="https://github.com/hhftechnology/tailscale-access/network/members"><img src="https://img.shields.io/github/forks/hhftechnology/tailscale-access.svg?style=social&label=Fork" /></a>
-    <a target="_blank" href="https://github.com/hhftechnology/tailscale-access/watchers"><img src="https://img.shields.io/github/watchers/hhftechnology/tailscale-access.svg?style=social&label=Watch" /></a><br>
-</div>
+# Tailscale Access for Traefik v3
 
-<div align="center" width="100%">
-    <p>This is a plugin for [Traefik](https://traefik.io) to build a **feature-rich static file server** as a middleware.</p>
-    <a target="_blank" href="https://github.com/hhftechnology/tailscale-access"><img src="https://img.shields.io/badge/maintainer-hhftechnology-orange" /></a>
-</div>
+![Tailscale Access by HHF Technology](.assets/banner.png)
 
-## 📝 Forums
+[![CI](https://github.com/hhftechnology/tailscale-access/actions/workflows/main.yml/badge.svg)](https://github.com/hhftechnology/tailscale-access/actions/workflows/main.yml)
+[License](LICENSE) · [Issues](https://github.com/hhftechnology/tailscale-access/issues) · [HHF Technology Forum](https://forum.hhf.technology/)
 
-[See the forums for further discussion here](https://forum.hhf.technology/)
-Make Traefik a powerful and secure rp!
+Tailscale Access restricts a Traefik route to explicitly allowed Tailscale accounts. It trusts user identity from a dedicated **Tailscale Serve** listener, not from a public client, forwarding headers, a browser connectivity check, or a session cookie.
 
+`Tailscale client → HTTPS via Tailscale Serve → dedicated 127.0.0.1 Traefik entrypoint → allowlist → private origin`
 
-A Traefik middleware plugin that provides secure access control by **actually testing Tailscale connectivity** rather than relying on unreliable IP address checking. This plugin solves the complex challenge of verifying real Tailscale connections in modern networking environments with a simple, efficient, client-side approach.
+> **Important for v2.0.0 users:** Do not rely on that version as the only access control on any public service. The new policy is incompatible with browser-probe settings and ignores legacy cookies. Until you can migrate, keep the service behind a separate trusted gate or off the public internet.
 
-### Our Connectivity-Based Solution
+## Before you start
 
-Instead of guessing IP addresses, we **actually test if the client can reach your Tailscale network**:
+- Run Tailscale Serve and Traefik on the **same trusted host and in the same network namespace**. On a shared server with untrusted processes, use a dedicated VM or network namespace. Loopback identifies the local machine, not the process that made the request.
+- Restrict reachability using your [Tailscale grants](https://tailscale.com/docs/features/access-control/grants). Use a node in the intended tailnet and do not share it with other tailnets if you require membership in your own tailnet. The middleware checks the login that Serve supplies; it does not independently determine a user's home tailnet.
+- Use **Serve**, not public **Funnel**. Do not put another proxy in front of the dedicated loopback entrypoint. Do not enable PROXY protocol on that entrypoint, publish its port, or expose its origin through another router.
+- Keep the Serve entrypoint TCP-only: do not enable `http3` there. QUIC socket context and IPv4-mapped IPv6 peers are denied; use native IPv4 loopback for the Serve hop.
+- Use a human account that Serve identifies. Tagged devices, Funnel callers and any request without a single recognized account login are denied.
+- The developer branch can be evaluated with a local plugin. Do not use a catalog version until its new tag and clean remote installation are verified.
 
-✅ **Real Connectivity Test**: JavaScript-based verification that actually tries to connect to your `.ts.net` domain  
-✅ **Proxy-Agnostic**: Works regardless of how many proxies are between client and server  
-✅ **Container-Friendly**: No dependency on IP address visibility  
-✅ **Ultra-Fast**: Client-side verification with zero server roundtrips  
-✅ **Secure Sessions**: Cryptographically secure session tokens after verification  
-✅ **Beautiful UI**: Modern, responsive verification interface  
-✅ **Zero Configuration**: Works out of the box with minimal setup  
+## Complete Docker Compose walkthrough
 
-## How It Works
+This standalone example starts a dedicated Tailscale Serve node, Traefik, and a disposable `whoami` app. No container publishes a host port. Tailscale and Traefik share one network namespace so Serve can reach Traefik at `127.0.0.1:18080`. The demo app lives on a separate internal Docker network with no direct tailnet or host listener. Keep other containers off both networks and do not use this node for Funnel or other workloads.
 
-Our simplified approach eliminates complex server-side verification endpoints:
+```text
+Tailnet client → HTTPS (Tailscale Serve)
+              → HTTP (127.0.0.1:18080, same namespace)
+              → Traefik + Tailscale Access allowlist
+              → HTTP (origin:80, internal Docker network)
+```
 
-1. **Interception**: Plugin intercepts requests to protected resources
-2. **Cookie Check**: Looks for existing valid verification cookie
-3. **Connectivity Test**: If not verified, serves an interactive verification page with JavaScript that:
-   - Tests actual connectivity to your `.ts.net` domain using multiple methods
-   - Tries HTTPS/HTTP requests with proper fallbacks
-   - Uses image loading and other techniques as backups
-4. **Client-Side Verification**: On successful connectivity test, JavaScript sets secure verification cookie directly
-5. **Immediate Access**: Page automatically redirects to original destination
-6. **Future Requests**: Subsequent requests with valid cookie are allowed through instantly
+**Prerequisites:** Docker with [Compose v2.23.1 or newer](https://docs.docker.com/reference/compose-file/configs/) for inline configs, a tailnet with [MagicDNS and HTTPS certificates enabled](https://tailscale.com/docs/how-to/set-up-https-certificates), and a human account with permission to enroll the node. Your [tailnet grants](https://tailscale.com/docs/features/access-control/grants) need to allow the intended clients to reach this node on HTTPS. The plugin checks the exact login that Serve provides in addition to those grants.
 
-### What Users See
+### 1. Get the reviewed plugin source
 
-When accessing a protected resource without verification, users see a beautiful verification page that:
+Use the v3 source, not the old v2 tag. This example loads the local plugin and does not depend on catalog indexing. For a deployment, check out the exact v3 tag or commit you reviewed before copying the files.
 
-- Tests connectivity to your Tailscale domain in real-time
-- Shows a progress indicator during verification
-- Provides clear success feedback with automatic redirect (3 seconds)
-- Offers helpful troubleshooting information on failure
-- Includes direct links to Tailscale installation and setup guides
+```sh
+git clone --branch dev https://github.com/hhftechnology/tailscale-access.git
+cd tailscale-access
+# If deploying a reviewed tag or commit, check it out here first.
+mkdir -p examples/compose/plugin/.assets
+cp go.mod .traefik.yml tailscale-access.go examples/compose/plugin/
+cp .assets/icon.png examples/compose/plugin/.assets/
+cd examples/compose
+```
 
-## Installation & Configuration
+The commands copy only the files Traefik needs, not your repository metadata or environment files.
 
-### Step 1: Add Plugin to Traefik
+### 2. Review the Compose file
+
+The complete [`examples/compose/compose.yml`](examples/compose/compose.yml) is included below. It contains both Traefik configurations; no other YAML file is required. Set `TAILSCALE_LOGIN` to the exact, case-sensitive account login shown by Tailscale, not the account's display name.
 
 ```yaml
-# traefik.yml (static configuration)
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    environment:
+      TS_HOSTNAME: tailscale-access-demo
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    networks:
+      - egress
+      - backend
+
+  traefik:
+    image: traefik:v3.8.2
+    restart: unless-stopped
+    network_mode: service:tailscale
+    working_dir: /
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    depends_on:
+      - tailscale
+      - origin
+    volumes:
+      - type: bind
+        source: ./plugin
+        target: /plugins-local/src/github.com/hhftechnology/tailscale-access/v3
+        read_only: true
+        bind:
+          create_host_path: false
+    configs:
+      - source: traefik-static
+        target: /etc/traefik/traefik.yml
+      - source: traefik-dynamic
+        target: /etc/traefik/routes.yml
+
+  origin:
+    image: traefik/whoami:v1.11.0
+    restart: unless-stopped
+    networks:
+      - backend
+
+configs:
+  traefik-static:
+    content: |
+      entryPoints:
+        tailscale-serve:
+          address: "127.0.0.1:18080"
+      providers:
+        file:
+          filename: /etc/traefik/routes.yml
+      experimental:
+        localPlugins:
+          tailscale-access:
+            moduleName: github.com/hhftechnology/tailscale-access/v3
+  traefik-dynamic:
+    content: |
+      http:
+        routers:
+          private-app:
+            rule: 'PathPrefix(`/`)'
+            entryPoints: [tailscale-serve]
+            middlewares: [allow-tailnet-users]
+            service: private-app
+        middlewares:
+          allow-tailnet-users:
+            plugin:
+              tailscale-access:
+                serveListener: "127.0.0.1:18080"
+                allowedUsers:
+                  - "${TAILSCALE_LOGIN:?set TAILSCALE_LOGIN to your exact account login}"
+        services:
+          private-app:
+            loadBalancer:
+              servers:
+                - url: "http://origin:80"
+
+networks:
+  egress: {}
+  backend:
+    internal: true
+
+volumes:
+  tailscale-state: {}
+```
+
+### 3. Start the stack and sign in to Tailscale
+
+```sh
+export TAILSCALE_LOGIN='alice@example.test'  # Replace with your exact login.
+docker compose config --quiet
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100 tailscale
+```
+
+On the first start, open the sign-in URL printed by the Tailscale container and complete enrollment in the intended tailnet. If your tailnet requires device approval, approve this node before continuing. No auth key is needed for this interactive flow. Keep the Tailscale state volume private; it preserves the node's identity across restarts.
+
+```sh
+docker compose exec tailscale tailscale status
+docker compose logs --tail=50 traefik
+```
+
+Wait until `tailscale status` shows the node signed in. If Traefik reports a plugin load error, check that the three plugin files and icon were copied from the reviewed v3 checkout.
+
+### 4. Enable tailnet-only HTTPS
+
+```sh
+docker compose exec tailscale tailscale serve --bg http://127.0.0.1:18080
+docker compose exec tailscale tailscale serve status
+```
+
+If Tailscale asks you to enable HTTPS/Serve, follow the setup link it prints and rerun the command. Open the exact HTTPS URL from `serve status` on a device signed in to the tailnet. Use [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve), not Funnel, and do not publish ports to make the example reachable.
+
+### 5. Verify access and make changes safely
+
+| Test from the client | Expected result |
+| --- | --- |
+| An allowlisted human account that can reach the node | HTTP 200 with the demo app response |
+| Another human account that can reach the node but is not on the allowlist | HTTP 403 |
+| A device outside the tailnet | No connection to the Serve URL |
+| Host or LAN access to Traefik or the origin | No published port for either service |
+
+If the allowed account gets 403, check the exact login, that Serve points to `http://127.0.0.1:18080`, and that the client is a human account, not a tagged device. For a short diagnostic session set `debugDecisionLogs: true` next to `serveListener` in the inline config, run `docker compose up -d --force-recreate traefik`, then read `docker compose logs traefik`. Turn it off after diagnosis. If you change `TAILSCALE_LOGIN`, recreate just Traefik the same way. If you recreate the **Tailscale** container, recreate Traefik as well so it joins the new network namespace.
+
+To stop the demo and keep its node state:
+
+```sh
+docker compose down
+```
+
+When retiring the demo permanently, remove the test node from the Tailscale admin console. Delete its state volume only if you no longer need that node identity. Before adapting this example to a real app, confirm the origin has no direct host, LAN or tailnet route, or protect any such route independently.
+
+## Manual setup for an existing Traefik deployment
+
+## 1. Configure Traefik's static settings
+
+Use the same port in all three places below: Traefik's entrypoint, the middleware policy, and Tailscale Serve. Use explicit IPv4 loopback, not `localhost`, an all-interface address, or a container port mapping. Merge these keys into your existing static configuration rather than replacing unrelated entrypoints.
+
+```yaml
+entryPoints:
+  tailscale-serve:
+    address: "127.0.0.1:18080"
+    asDefault: false
 experimental:
-  plugins:
-    tailscale-connectivity:
-      moduleName: github.com/hhftechnology/tailscale-access
-      version: v2.0.0
+  localPlugins:
+    tailscale-access:
+      moduleName: github.com/hhftechnology/tailscale-access/v3
 ```
 
-### Step 2: Configure Middleware
+Before enabling Serve, make sure existing routers cannot attach to the new listener. On a shared Traefik instance, set `asDefault: true` on the existing entrypoints intended for routers without an explicit binding. Leave the Serve entrypoint out of that set. Alternatively, explicitly bind every other router to its intended entrypoints. `asDefault: false` alone does not exclude an entrypoint if none are marked `true`. Check the effective router bindings in the Traefik dashboard or API: only your intended, middleware-protected routers should list `tailscale-serve`.
 
-```yaml
-# dynamic-config.yml (dynamic configuration)
-http:
-  middlewares:
-    tailscale-auth:
-      plugin:
-        tailscale-connectivity:
-          testDomain: "your-company.ts.net"  # REQUIRED: Your Tailscale domain
-          sessionTimeout: "24h"              # How long verification lasts
-          allowLocalhost: true               # Allow localhost for development
-```
+For a local plugin, place the checked-out, reviewed source at `./plugins-local/src/github.com/hhftechnology/tailscale-access/v3`, relative to Traefik's working directory. See the [Traefik plugin loading docs](https://plugins.traefik.io/install). After a new catalog release has been verified, use `experimental.plugins` (instead of `localPlugins`) with the exact same `moduleName` and the verified release tag as `version`.
 
-### Step 3: Apply to Routes
+## 2. Add the middleware and private route
+
+Replace the example logins with the exact login values Tailscale supplies and point the service to your private backend. Add the dynamic configuration without replacing your current file provider:
+
+- If `providers.file.filename` is set, keep that filename and merge only the new router, middleware and service entries into the existing file.
+- If `providers.file.directory` is set, keep the directory and add `tailscale-access.yml` there.
+- If you have no file provider, set `providers.file.filename` to `/etc/traefik/tailscale-access.yml` and save the example there.
+
+After reloading the configuration, verify existing routes still work before starting Serve.
 
 ```yaml
 http:
   routers:
-    protected-service:
-      rule: "Host(`internal.company.com`)"
-      service: "my-backend-service"
-      middlewares:
-        - "tailscale-auth"
-      tls: {}
+    private-app:
+      rule: PathPrefix(`/`)
+      entryPoints: [tailscale-serve]
+      middlewares: [allow-tailnet-users]
+      service: private-app
+  middlewares:
+    allow-tailnet-users:
+      plugin:
+        tailscale-access:
+          serveListener: "127.0.0.1:18080"
+          allowedUsers:
+            - "alice@example.test"
+            - "bob@example.test"
+  services:
+    private-app:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
 ```
 
-## Configuration Options
+| Setting | Requirement |
+| --- | --- |
+| `serveListener` | Required. Exact `127.0.0.1:<port>` address from the static entrypoint. Default is unset. |
+| `debugDecisionLogs` | Optional, default `false`. Set `true` temporarily to log an allow/deny decision and a fixed reason code on stderr. No logins, addresses, request URLs or headers are recorded. |
+| `allowedUsers` | Required. 1–1024 unique, case-sensitive account logins, no wildcards. The policy accepts ASCII letters, digits and `@._+-`, up to 254 bytes. Encoded/non-ASCII logins are not supported. |
 
-### Basic Configuration
+Use separate middleware instances for separate application allowlists. Serve terminates HTTPS; its proxy hop stays on private loopback. The middleware does not provide identity to the app. It strips Tailscale and common proxy identity headers, but is not a universal header sanitizer. Do not trust caller-supplied identity headers or use `X-Forwarded-For` as identity; the gate ignores it and does not modify it. The middleware sets no cookie and makes no redirect.
 
-```yaml
-tailscale-connectivity:
-  testDomain: "mycompany.ts.net"    # REQUIRED: Your Tailscale domain to test against
-  sessionTimeout: "24h"             # Session validity duration (default: 24h)
-  allowLocalhost: true              # Allow localhost bypass for development (default: true)
-  enableDebugLogging: false         # Enable debug logging (default: false)
+## 3. Start Serve and verify
+
+First confirm Traefik loaded the middleware without config errors and that both the dedicated listener and origin are private. Then configure Serve with the exact loopback backend:
+
+```sh
+tailscale serve --bg http://127.0.0.1:18080
+tailscale serve status
 ```
 
-### Production Configuration
+1. Open the HTTPS Serve URL from an approved Tailscale account. It should reach the app.
+2. Try another Tailscale account that can reach the node but is not in `allowedUsers`. It should receive HTTP 403, with no origin response.
+3. From off the tailnet, the Serve URL should not provide access. Do not enable Funnel to resolve a reachability problem.
+4. Verify the app is not also reachable at its origin port or through a different Traefik router or entrypoint.
 
-```yaml
-tailscale-connectivity:
-  testDomain: "production.ts.net"
-  sessionTimeout: "8h"              # Shorter sessions for production
-  allowLocalhost: false             # No localhost bypass in production
-  secureOnly: true                  # Require HTTPS for cookies (default: true)
-  cookieDomain: ".company.com"      # Restrict cookie scope
-  customErrorMessage: "Company VPN connection required"
-  successMessage: "VPN verified! Redirecting to dashboard..."
-```
+If a valid account gets 403, temporarily enable `debugDecisionLogs` on the middleware. `listener` means the request did not arrive on the configured IPv4 TCP socket; `peer` means the hop was not native IPv4 loopback; `identity` means Serve did not supply exactly one valid login; `allowlist` means the login was not on the exact-match list. `allowed` records a successful gate decision, not an origin response. Turn debug decision logging off after diagnosis: it emits one line per request and intentionally cannot identify who accessed the service. The upstream service is not contacted on a denial.
 
-### Custom Styling
+## Migrate or roll back
 
-```yaml
-tailscale-connectivity:
-  testDomain: "company.ts.net"
-  customCSS: |
-    /* Company branding */
-    body {
-      background: linear-gradient(135deg, #1e3a8a 0%, #3730a3 100%);
-    }
-    .verification-card {
-      border-top: 5px solid #f59e0b;
-    }
-    .header h1 {
-      color: #1e3a8a;
-    }
-  customScript: |
-    // Custom analytics or additional logic
-    console.log('Company Tailscale verification loaded');
-    // gtag('event', 'tailscale_verification_started');
-```
+This is a breaking change. Update `moduleName` from `github.com/hhftechnology/tailscale-access` to `github.com/hhftechnology/tailscale-access/v3`. Catalog installs must also change `version` from `v2.0.0` to the verified v3 tag (first planned tag: `v3.0.0`). For local installs, move the source to `plugins-local/src/github.com/hhftechnology/tailscale-access/v3` and omit `version`.
 
-### Complete Configuration Reference
+Remove `testDomain`, browser script/style settings, cookie options, and the localhost exception. Replace them with the explicit policy above, enforce the private route first, and test an allowed and denied account before cutting over. Sign-in state from previous versions grants no access. To roll back, disable the affected route or use your previous **independent** access gate; do not make the old plugin the only control.
 
-```yaml
-tailscale-connectivity:
-  # Required
-  testDomain: "company.ts.net"
-  
-  # Session Management
-  sessionTimeout: "24h"             # Duration (e.g., "1h", "30m", "24h")
-  
-  # Security
-  secureOnly: true                  # HTTPS-only cookies
-  cookieDomain: ".example.com"      # Cookie domain restriction
-  requireUserAgent: true            # Require User-Agent header
-  
-  # Development
-  allowLocalhost: true              # Localhost bypass
-  enableDebugLogging: false         # Debug output
-  
-  # Customization
-  customErrorMessage: "Custom error message"
-  successMessage: "Custom success message"
-  customCSS: "/* Custom styles */"
-  customScript: "/* Custom JavaScript */"
-```
+## Development and catalog verification
 
-## Use Cases
+Use Go 1.27.5. Run `make` for format, vet, race and coverage; CI additionally runs pinned lint and vulnerability tools, builds for Linux amd64/arm64, and exercises real Traefik 3.8.2 with both Yaegi runtimes. The smoke tests use a local proxy-hop fixture, not a live tailnet. Validate a live deployment separately with the checks above.
 
-### Corporate Internal Tools
+Repository administrators must protect `master`: require a pull request, at least one approving review and the `Native Go, security and Traefik` check; disallow direct and force pushes, including administrative bypass. The workflow skips publication on a direct push, but it is not a substitute for branch protection.
 
-Protect company dashboards, admin panels, and internal APIs:
+The single CI workflow publishes after the exact merged PR commit passes CI on `master`. It starts with `v3.0.0` when no stable tag exists in the 3.0 series, then increments the patch for subsequent releases. PR checks, dev pushes, direct master pushes and superseded runs do not publish. The publisher atomically claims the tag, verifies its remote commit before and after creating the release, and refuses to use a tag owned by a different commit. A rerun never moves an existing tag. Configure a tag ruleset that prevents updates and deletions of release tags while still allowing their creation, or enable GitHub immutable releases and protect the tags before publishing. The workflow cannot itself prevent someone with permission from moving a tag during or after publication. Change `RELEASE_SERIES` deliberately for a new minor or major line; the major must match the Go module suffix.
 
-```yaml
-internal-tools-auth:
-  plugin:
-    tailscale-connectivity:
-      testDomain: "corp.ts.net"
-      sessionTimeout: "8h"
-      allowLocalhost: false
-      customErrorMessage: "Internal tools require corporate VPN access"
-```
+Catalog publication is separate. Do not change the existing v2.0.0 tag. After the GitHub release, verify the new tag through the public Go module proxy, close the analyzer issue to retrigger discovery if still open, and confirm both the resulting listing and a fresh remote install. The old catalog entry may need separate coordination with Traefik.
 
-### Development Environments
-
-Allow both Tailscale and localhost access for development:
-
-```yaml
-dev-auth:
-  plugin:
-    tailscale-connectivity:
-      testDomain: "dev.ts.net"
-      sessionTimeout: "168h"    # 1 week for convenience
-      allowLocalhost: true
-      enableDebugLogging: true
-```
-
-### Multi-Tenant Access
-
-Different Tailscale networks for different user groups:
-
-```yaml
-# Customer portal
-customer-auth:
-  plugin:
-    tailscale-connectivity:
-      testDomain: "customers.ts.net"
-      sessionTimeout: "4h"
-      customCSS: |
-        .header h1 { color: #2563eb; }
-        body { background: linear-gradient(135deg, #dbeafe 0%, #bfdbfe 100%); }
-
-# Partner API
-partner-auth:
-  plugin:
-    tailscale-connectivity:
-      testDomain: "partners.ts.net"
-      sessionTimeout: "2h"
-      requireUserAgent: true
-```
-
-## Docker Compose Example
-
-```yaml
-version: '3.8'
-services:
-  traefik:
-    image: traefik:v3.0
-    command:
-      - "--experimental.plugins.tailscale-connectivity.modulename=github.com/hhftechnology/tailscale-access"
-      - "--experimental.plugins.tailscale-connectivity.version=v2.0.0"
-    volumes:
-      - ./config:/etc/traefik/dynamic
-      - /var/run/docker.sock:/var/run/docker.sock
-    ports:
-      - "80:80"
-      - "443:443"
-    labels:
-      - "traefik.enable=false"
-
-  my-app:
-    image: nginx:alpine
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.my-app.rule=Host(`app.company.com`)"
-      - "traefik.http.routers.my-app.middlewares=tailscale-auth"
-      - "traefik.http.routers.my-app.tls=true"
-```
-
-## Kubernetes Example
-
-```yaml
-apiVersion: traefik.containo.us/v1alpha1
-kind: Middleware
-metadata:
-  name: tailscale-auth
-spec:
-  plugin:
-    tailscale-connectivity:
-      testDomain: "k8s-cluster.ts.net"
-      sessionTimeout: "12h"
-      allowLocalhost: false
-      customErrorMessage: "Kubernetes access requires Tailscale VPN"
-
----
-apiVersion: traefik.containo.us/v1alpha1
-kind: IngressRoute
-metadata:
-  name: protected-ingress
-spec:
-  entryPoints:
-    - websecure
-  routes:
-    - match: Host(`dashboard.k8s.company.com`)
-      kind: Rule
-      middlewares:
-        - name: tailscale-auth
-      services:
-        - name: kubernetes-dashboard
-          port: 443
-  tls:
-    secretName: dashboard-tls
-```
-
-## 🔧 Troubleshooting
-
-### Enable Debug Mode
-
-```yaml
-tailscale-connectivity:
-  enableDebugLogging: true
-```
-
-Look for debug output in Traefik logs:
-```bash
-docker logs traefik 2>&1 | grep -i tailscale
-```
-
-### Common Issues
-
-**❌ "testDomain must be configured"**  
-- You must specify your Tailscale domain in the configuration
-
-**❌ Verification always fails**  
-- Ensure your Tailscale domain is accessible from client browsers
-- Check that the domain responds to HTTPS requests: `curl -I https://your-domain.ts.net/`
-- Verify Tailscale is running on client devices
-
-**❌ Mixed Content errors in browser console**  
-- Ensure your Tailscale domain supports HTTPS if your main site uses HTTPS
-- Check browser developer tools for security errors
-
-**❌ Sessions expire too quickly**  
-- Increase `sessionTimeout` value (e.g., `"168h"` for 1 week)
-- Check that cookies are being set properly (requires HTTPS in production)
-
-**❌ Plugin not loading**  
-- Verify plugin name matches exactly: `tailscale-connectivity`
-- Check Traefik logs for plugin loading errors
-- Ensure middleware is applied to the correct router
-
-### Testing Your Setup
-
-1. **Verify your Tailscale domain is accessible:**
-   ```bash
-   # From a Tailscale-connected device:
-   curl -I https://your-domain.ts.net/
-   # Should return HTTP 200
-   ```
-
-2. **Test the verification flow:**
-   - Access your protected service from a non-Tailscale device
-   - Should see the verification page with connectivity test
-   - Connect to Tailscale and refresh
-   - Should automatically verify and redirect
-
-3. **Check browser developer tools:**
-   - Open F12 → Console tab
-   - Look for connectivity test messages
-   - Should see "HTTPS connectivity test succeeded" for working setups
-
-## Performance
-
-- **Verified Requests**: ~0.05ms overhead (simple cookie check only)
-- **Verification Page**: Served instantly with embedded CSS/JS
-- **Memory Usage**: Minimal - only validates cookie existence
-- **Network Impact**: Client-side connectivity test only (no server roundtrips)
-- **Scalability**: Handles thousands of concurrent users efficiently
-
-### Benchmark Results
-
-```bash
-go test -bench=. -benchmem
-
-BenchmarkVerifiedRequest-8        5000000    0.05 ms/op    0 B/op    0 allocs/op
-BenchmarkVerificationPage-8       1000000    1.2 ms/op     4096 B/op 1 allocs/op
-```
-
-## Security Features
-
-- **Real Connectivity Verification**: Only clients actually connected to Tailscale can set verification cookies
-- **Secure Cookie Flags**: HttpOnly, Secure, SameSite=Lax for production environments
-- **Session Timeout**: Configurable automatic session expiration
-- **Domain Restriction**: Optional cookie domain scoping for multi-domain setups
-- **No IP Dependencies**: Immune to IP spoofing and proxy manipulation
-- **Client-Side Security**: Verification token generation uses domain-specific data
-
-## Customization
-
-### Custom Error Messages
-
-```yaml
-customErrorMessage: |
-  🔐 This service requires connection to our company VPN. 
-  
-  Please install Tailscale from https://tailscale.com and connect to the 'Company' network.
-  
-  Need help? Contact IT support at support@company.com
-
-successMessage: |
-  ✅ VPN connection verified! Welcome to the secure portal.
-  
-  You'll be redirected automatically in a few seconds.
-```
-
-### Custom Styling
-
-```yaml
-customCSS: |
-  /* Dark theme */
-  body { 
-    background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%); 
-    color: #fff; 
-  }
-  .verification-card { 
-    background: #2d2d2d; 
-    border: 1px solid #444; 
-  }
-  
-  /* Company branding */
-  .tailscale-logo { display: none; }
-  .header::before { 
-    content: url('data:image/svg+xml;base64,...'); /* Your logo */
-    display: block;
-    margin: 0 auto 20px;
-  }
-  
-  /* Custom animations */
-  .verification-card {
-    animation: slideUp 0.6s ease-out, glow 2s infinite;
-  }
-  
-  @keyframes glow {
-    0%, 100% { box-shadow: 0 0 20px rgba(59, 130, 246, 0.3); }
-    50% { box-shadow: 0 0 30px rgba(59, 130, 246, 0.6); }
-  }
-```
-
-### Additional JavaScript
-
-```yaml
-customScript: |
-  // Analytics tracking
-  if (typeof gtag !== 'undefined') {
-    gtag('event', 'tailscale_verification_started', {
-      'test_domain': testDomain,
-      'page_location': window.location.href
-    });
-  }
-  
-  // Additional security checks
-  if (navigator.userAgent.includes('bot')) {
-    console.warn('Bot detected during verification');
-  }
-  
-  // Custom success handler
-  window.addEventListener('tailscale_verification_success', function() {
-    console.log('Custom verification success handler');
-  });
-```
-
-## Migration from IP-Based Plugin
-
-If you're upgrading from an IP-based version:
-
-### 1. Update Plugin Configuration
-
-```yaml
-# Old IP-based approach:
-old-tailscale-auth:
-  tailscaleRanges: ["100.64.0.0/10"]
-  additionalRanges: ["10.0.0.0/8"]
-  headersToCheck: ["X-Forwarded-For", "X-Real-IP"]
-  trustedProxies: ["10.0.0.1"]
-
-# New connectivity-based approach:
-tailscale-connectivity:
-  testDomain: "your-domain.ts.net"  # Much simpler!
-  sessionTimeout: "24h"
-  allowLocalhost: true
-```
-
-### 2. Remove IP-Related Settings
-
-Delete these old configurations:
-- `tailscaleRanges`
-- `additionalRanges` 
-- `headersToCheck`
-- `trustedProxies`
-- Any IP-based logic
-
-### 3. Update Plugin Name
-
-```yaml
-# Change from:
-experimental:
-  plugins:
-    old-tailscale-auth:
-      moduleName: github.com/company/old-plugin
-
-# To:
-experimental:
-  plugins:
-    tailscale-connectivity:
-      moduleName: github.com/hhftechnology/tailscale-access
-```
-
-### 4. Test Thoroughly
-
-The new approach works completely differently:
-- Test with various network configurations
-- Verify localhost bypass works as expected
-- Check that Tailscale-connected clients can access resources
-- Ensure non-Tailscale clients see verification page
-
-## Testing
-
-### Run the Test Suite
-
-```bash
-# Basic tests
-go test -v ./...
-
-# With coverage
-go test -v -cover ./...
-
-# Benchmarks
-go test -bench=. -benchmem
-
-# Specific test categories
-go test -v -run TestBasicFunctionality
-go test -v -run TestConfiguration
-go test -v -run TestSecurity
-```
-
-### Manual Testing
-
-1. **Test verification flow:**
-   ```bash
-   # Without Tailscale - should show verification page
-   curl -v https://your-protected-site.com/
-   
-   # With Tailscale - should work after verification
-   curl -v https://your-protected-site.com/
-   ```
-
-2. **Test localhost bypass:**
-   ```bash
-   curl -v http://localhost:8080/protected
-   # Should bypass verification if allowLocalhost: true
-   ```
-
-## Contributing
-
-We welcome contributions! This plugin is open source and community-driven.
-
-### Development Setup
-
-```bash
-git clone https://github.com/hhftechnology/tailscale-access
-cd tailscale-access
-go mod tidy
-make test
-```
-
-### Testing Locally
-
-```bash
-# Run all tests
-make test
-
-# Run with Yaegi (Traefik's interpreter)
-yaegi test -v .
-
-# Benchmarks
-go test -bench=. -benchmem
-
-# Integration tests
-go test -v -run TestIntegration
-```
-
-### Submitting Issues
-
-When reporting issues, please include:
-- Traefik version
-- Plugin configuration (remove sensitive data)
-- Browser console output
-- Traefik logs with debug enabled
-
-## License
-
-Apache License 2.0 - see [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- [Traefik](https://traefik.io/) for the excellent reverse proxy and plugin system
-- [Tailscale](https://tailscale.com/) for revolutionizing VPN technology
-- The open source community for feedback and contributions
-
----
-
-**Ready to secure your services the smart way?** 
-
-Install the Tailscale Connectivity Authentication plugin and never worry about complex IP detection again! This simplified approach provides rock-solid security with zero configuration headaches.
- **Get started in under 5 minutes** with our quick setup guide above!
+For sensitive reports, use [GitHub private vulnerability reporting](https://github.com/hhftechnology/tailscale-access/security/advisories/new) if enabled. Do not file detailed security reports in public issues.
