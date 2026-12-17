@@ -4,7 +4,10 @@ linters:
   enable:
     - errcheck
     - errorlint
+    - gocritic
+    - gosec
     - govet
     - ineffassign
+    - revive
     - staticcheck
     - unused

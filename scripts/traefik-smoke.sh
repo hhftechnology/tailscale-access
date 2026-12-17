@@ -16,7 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-module=github.com/hhftechnology/tailscale-access/v3
+module="$(cd "$repo" && go list -m)"
 plugin="plugins-local/src/$module"
 mkdir -p "$dir/$plugin/.assets"
 cp "$repo/"{go.mod,.traefik.yml,tailscale-access.go} "$dir/$plugin/"
@@ -96,6 +96,7 @@ http:
         tailscaleaccess:
           serveListener: "127.0.0.1:$trusted"
           allowedUsers: [alice@example.test]
+          debugDecisionLogs: true
     invalid:
       plugin:
         tailscaleaccess:
@@ -138,4 +139,12 @@ expect 404 "$trusted" -H 'Host: invalid.example.test'
 expect 200 "$other" -H 'Host: existing.example.test'
 [[ "$(cat body)" == "origin-ok" ]]
 expect 404 "$trusted" -H 'Host: existing.example.test'
+grep -Fq 'level=debug event=access_decision allowed=true reason=allowed' traefik.log
+for reason in identity allowlist listener; do
+  grep -Fq "level=debug event=access_decision allowed=false reason=$reason" traefik.log
+done
+if grep -Eq '(alice|bob)@example\.test' traefik.log; then
+  echo 'A test login leaked into the Traefik log' >&2
+  exit 1
+fi
 printf 'Traefik / Yaegi %s: all eight routing checks passed\n' "$runtime"

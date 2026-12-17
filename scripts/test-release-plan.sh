@@ -31,9 +31,12 @@ git tag v3.0.10
 expect v3.0.10
 git commit --allow-empty -qm another
 expect v3.0.11
+for malformed in 3 3.0.1 1.0; do
+  deny "$malformed" "$(git rev-parse HEAD)"
+done
 deny 2.0 "$(git rev-parse HEAD)"
 deny 3.0 "$base"
 git checkout -q --detach "$base"
 git commit --allow-empty -qm divergent
 deny 3.0 "$(git rev-parse HEAD)"
-echo 'Release plan: eight checks passed'
+echo 'Release plan: eleven checks passed'

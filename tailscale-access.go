@@ -4,8 +4,10 @@ package v3
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -18,8 +20,9 @@ const (
 
 // Config contains the dedicated Serve listener and the exact permitted logins.
 type Config struct {
-	ServeListener string   `json:"serveListener,omitempty"`
-	AllowedUsers  []string `json:"allowedUsers,omitempty"`
+	ServeListener     string   `json:"serveListener,omitempty"`
+	AllowedUsers      []string `json:"allowedUsers,omitempty"`
+	DebugDecisionLogs bool     `json:"debugDecisionLogs,omitempty"`
 }
 
 // CreateConfig deliberately grants no access by default.
@@ -29,6 +32,7 @@ type access struct {
 	next     http.Handler
 	listener string
 	users    map[string]struct{}
+	debug    *log.Logger
 }
 
 // New validates and snapshots the policy before Traefik installs it.
@@ -57,7 +61,11 @@ func New(_ context.Context, next http.Handler, cfg *Config, _ string) (http.Hand
 		}
 		users[login] = struct{}{}
 	}
-	return &access{next: next, listener: cfg.ServeListener, users: users}, nil
+	a := &access{next: next, listener: cfg.ServeListener, users: users}
+	if cfg.DebugDecisionLogs {
+		a.debug = log.New(os.Stderr, "tailscale-access ", log.LstdFlags|log.LUTC)
+	}
+	return a, nil
 }
 
 // Allow only bounded, exact printable ASCII identifiers, not display names,
@@ -77,35 +85,60 @@ func validLogin(login string) bool {
 	return true
 }
 
-func (a *access) trustedTransport(r *http.Request) bool {
+// decision returns one of a fixed set of reason codes. No request data is logged.
+func (a *access) decision(r *http.Request) string {
 	addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
 	if !ok || addr == nil || addr.String() != a.listener {
-		return false
+		return "listener"
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	return err == nil && host == "127.0.0.1"
+	if err != nil || host != "127.0.0.1" {
+		return "peer"
+	}
+	logins := r.Header.Values(loginHeader)
+	if len(logins) != 1 || !validLogin(logins[0]) {
+		return "identity"
+	}
+	if _, allowed := a.users[logins[0]]; !allowed {
+		return "allowlist"
+	}
+	return "allowed"
+}
+
+func stripIdentityHeader(name string) bool {
+	name = strings.ToLower(name)
+	if strings.HasPrefix(name, "tailscale-") || strings.HasPrefix(name, "x-tailscale-") ||
+		strings.HasPrefix(name, "x-auth-request-") {
+		return true
+	}
+	switch name {
+	case "x-forwarded-user", "x-forwarded-email", "x-forwarded-groups", "x-remote-user", "remote-user":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *access) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if a.trustedTransport(r) {
-		logins := r.Header.Values(loginHeader)
-		if len(logins) == 1 && validLogin(logins[0]) {
-			if _, allowed := a.users[logins[0]]; allowed {
-				// This is a gate, not an identity provider for upstream apps.
-				// Work on a copy to avoid changing another handler's request.
-				forwarded := r.WithContext(r.Context())
-				forwarded.Header = r.Header.Clone()
-				for name := range forwarded.Header {
-					if strings.HasPrefix(strings.ToLower(name), "tailscale-") {
-						delete(forwarded.Header, name)
-					}
-				}
-				a.next.ServeHTTP(w, forwarded)
-				return
-			}
+	reason := a.decision(r)
+	allowed := reason == "allowed"
+	if a.debug != nil {
+		a.debug.Printf("level=debug event=access_decision allowed=%t reason=%s", allowed, reason)
+	}
+	if !allowed {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	// This gate never supplies identity to upstream apps.
+	forwarded := r.WithContext(r.Context())
+	forwarded.Header = r.Header.Clone()
+	for name := range forwarded.Header {
+		if stripIdentityHeader(name) {
+			delete(forwarded.Header, name)
 		}
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.Error(w, "Forbidden", http.StatusForbidden)
+	a.next.ServeHTTP(w, forwarded)
 }

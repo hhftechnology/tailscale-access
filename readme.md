@@ -16,6 +16,7 @@ Tailscale Access restricts a Traefik route to explicitly allowed Tailscale accou
 - Run Tailscale Serve and Traefik on the **same trusted host and in the same network namespace**. On a shared server with untrusted processes, use a dedicated VM or network namespace. Loopback identifies the local machine, not the process that made the request.
 - Restrict reachability using your [Tailscale grants](https://tailscale.com/docs/features/access-control/grants). Use a node in the intended tailnet and do not share it with other tailnets if you require membership in your own tailnet. The middleware checks the login that Serve supplies; it does not independently determine a user's home tailnet.
 - Use **Serve**, not public **Funnel**. Do not put another proxy in front of the dedicated loopback entrypoint. Do not enable PROXY protocol on that entrypoint, publish its port, or expose its origin through another router.
+- Keep the Serve entrypoint TCP-only: do not enable `http3` there. QUIC socket context and IPv4-mapped IPv6 peers are denied; use native IPv4 loopback for the Serve hop.
 - Use a human account that Serve identifies. Tagged devices, Funnel callers and any request without a single recognized account login are denied.
 - The developer branch can be evaluated with a local plugin. Do not use a catalog version until its new tag and clean remote installation are verified.
 
@@ -74,9 +75,10 @@ http:
 | Setting | Requirement |
 | --- | --- |
 | `serveListener` | Required. Exact `127.0.0.1:<port>` address from the static entrypoint. Default is unset. |
+| `debugDecisionLogs` | Optional, default `false`. Set `true` temporarily to log an allow/deny decision and a fixed reason code on stderr. No logins, addresses, request URLs or headers are recorded. |
 | `allowedUsers` | Required. 1–1024 unique, case-sensitive account logins, no wildcards. The policy accepts ASCII letters, digits and `@._+-`, up to 254 bytes. Encoded/non-ASCII logins are not supported. |
 
-Use separate middleware instances for separate application allowlists. Serve terminates HTTPS; its proxy hop stays on private loopback. The middleware removes Tailscale headers before forwarding to the app and does not set a cookie, redirect or log the user's identity.
+Use separate middleware instances for separate application allowlists. Serve terminates HTTPS; its proxy hop stays on private loopback. The middleware does not provide identity to the app. It strips Tailscale and common proxy identity headers, but is not a universal header sanitizer. Do not trust caller-supplied identity headers or use `X-Forwarded-For` as identity; the gate ignores it and does not modify it. The middleware sets no cookie and makes no redirect.
 
 ## 3. Start Serve and verify
 
@@ -92,15 +94,19 @@ tailscale serve status
 3. From off the tailnet, the Serve URL should not provide access. Do not enable Funnel to resolve a reachability problem.
 4. Verify the app is not also reachable at its origin port or through a different Traefik router or entrypoint.
 
-If a valid account gets 403, check its exact login, the static listener, the Serve destination and whether the account is human rather than a tagged device. The upstream service is not contacted on a denial.
+If a valid account gets 403, temporarily enable `debugDecisionLogs` on the middleware. `listener` means the request did not arrive on the configured IPv4 TCP socket; `peer` means the hop was not native IPv4 loopback; `identity` means Serve did not supply exactly one valid login; `allowlist` means the login was not on the exact-match list. `allowed` records a successful gate decision, not an origin response. Turn debug decision logging off after diagnosis: it emits one line per request and intentionally cannot identify who accessed the service. The upstream service is not contacted on a denial.
 
 ## Migrate or roll back
 
-This is a breaking change. Remove `testDomain`, browser script/style settings, cookie options, and the localhost exception. Replace them with the explicit policy above, enforce the private route first, and test an allowed and denied account before cutting over. Sign-in state from previous versions grants no access. To roll back, disable the affected route or use your previous **independent** access gate; do not make the old plugin the only control.
+This is a breaking change. Update `moduleName` from `github.com/hhftechnology/tailscale-access` to `github.com/hhftechnology/tailscale-access/v3`. Catalog installs must also change `version` from `v2.0.0` to the verified v3 tag (first planned tag: `v3.0.0`). For local installs, move the source to `plugins-local/src/github.com/hhftechnology/tailscale-access/v3` and omit `version`.
+
+Remove `testDomain`, browser script/style settings, cookie options, and the localhost exception. Replace them with the explicit policy above, enforce the private route first, and test an allowed and denied account before cutting over. Sign-in state from previous versions grants no access. To roll back, disable the affected route or use your previous **independent** access gate; do not make the old plugin the only control.
 
 ## Development and catalog verification
 
 Use Go 1.27.5. Run `make` for format, vet, race and coverage; CI additionally runs pinned lint and vulnerability tools, builds for Linux amd64/arm64, and exercises real Traefik 3.8.2 with both Yaegi runtimes. The smoke tests use a local proxy-hop fixture, not a live tailnet. Validate a live deployment separately with the checks above.
+
+Repository administrators must protect `master`: require a pull request, at least one approving review and the `Native Go, security and Traefik` check; disallow direct and force pushes, including administrative bypass. The workflow skips publication on a direct push, but it is not a substitute for branch protection.
 
 The single CI workflow publishes after the exact merged PR commit passes CI on `master`. It starts with `v3.0.0` when no stable tag exists in the 3.0 series, then increments the patch for subsequent releases. PR checks, dev pushes, direct master pushes and superseded runs do not publish. A rerun never moves an existing tag. Change `RELEASE_SERIES` deliberately for a new minor or major line; the major must match the Go module suffix.
 

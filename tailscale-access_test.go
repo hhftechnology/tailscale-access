@@ -1,12 +1,16 @@
 package v3
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -77,6 +81,8 @@ func TestAuthorization(t *testing.T) {
 		{"encoded word", local, "127.0.0.1:22112", []string{"=?utf-8?q?alice?="}, 403},
 		{"oversized identity", local, "127.0.0.1:22112", []string{strings.Repeat("a", 255)}, 403},
 		{"invalid identity", local, "127.0.0.1:22112", []string{"a\x00b"}, 403},
+		{"QUIC listener", &net.UDPAddr{IP: local.IP, Port: local.Port}, "127.0.0.1:22112", []string{okLogin}, 403},
+		{"IPv4-mapped peer", local, "[::ffff:127.0.0.1]:22112", []string{okLogin}, 403},
 		{"external peer", local, "192.0.2.2:22112", []string{okLogin}, 403},
 		{"different loopback peer", local, "127.0.0.2:22112", []string{okLogin}, 403},
 		{"malformed peer", local, "127.0.0.1", []string{okLogin}, 403},
@@ -91,7 +97,8 @@ func TestAuthorization(t *testing.T) {
 			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				if r.Method != http.MethodPost || r.URL.RequestURI() != "/resource?q=1" ||
-					r.Header.Get("X-Application") != "preserved" ||
+					r.Header.Get("X-Application") != "preserved" || r.Header.Get("X-Forwarded-For") != "127.0.0.1" ||
+					r.Header.Get("X-Tailscale-User-Login") != "" || r.Header.Get("X-Auth-Request-User") != "" || r.Header.Get("X-Forwarded-User") != "" ||
 					r.Header.Get(loginHeader) != "" || r.Header.Get("Tailscale-User-Name") != "" {
 					t.Error("upstream received an incorrectly filtered request")
 				}
@@ -113,6 +120,9 @@ func TestAuthorization(t *testing.T) {
 			req.Header.Set("X-Forwarded-For", "127.0.0.1")
 			req.Header.Set("Tailscale-User-Name", "Example Display Name")
 			req.Header.Set("X-Application", "preserved")
+			req.Header.Set("X-Tailscale-User-Login", "ignored@example.test")
+			req.Header.Set("X-Auth-Request-User", "ignored")
+			req.Header.Set("X-Forwarded-User", "ignored")
 			if tc.logins != nil {
 				req.Header[loginHeader] = tc.logins
 			}
@@ -135,4 +145,86 @@ func TestAuthorization(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigurationAcceptsLimits(t *testing.T) {
+	users := make([]string, 1024)
+	for i := range users {
+		users[i] = fmt.Sprintf("user%d@example.test", i)
+	}
+	cases := map[string]*Config{
+		"1024 entries": {ServeListener: listener, AllowedUsers: users},
+		"254 bytes":    {ServeListener: listener, AllowedUsers: []string{strings.Repeat("a", 254)}},
+		"port 1":       {ServeListener: "127.0.0.1:1", AllowedUsers: []string{"alice"}},
+		"port 65535":   {ServeListener: "127.0.0.1:65535", AllowedUsers: []string{"alice"}},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := New(context.Background(), http.NotFoundHandler(), cfg, "test"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDecisionLogs(t *testing.T) {
+	cfg := config()
+	h, err := New(context.Background(), http.NotFoundHandler(), cfg, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok := h.(*access)
+	if !ok || a.debug != nil {
+		t.Fatal("decision logging must be opt-in")
+	}
+	cfg.DebugDecisionLogs = true
+	h, err = New(context.Background(), http.NotFoundHandler(), cfg, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok = h.(*access)
+	if !ok || a.debug == nil {
+		t.Fatal("debug logging not configured")
+	}
+	var out bytes.Buffer
+	a.debug = log.New(&out, "", 0)
+	local := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 18080}
+	cases := []struct {
+		reason string
+		local  *net.TCPAddr
+		remote string
+		login  string
+	}{
+		{"listener", nil, "127.0.0.1:12345", cfg.AllowedUsers[0]},
+		{"peer", local, "192.0.2.1:12345", cfg.AllowedUsers[0]},
+		{"identity", local, "127.0.0.1:12345", ""},
+		{"allowlist", local, "127.0.0.1:12345", "blocked@example.test"},
+		{"allowed", local, "127.0.0.1:12345", cfg.AllowedUsers[0]},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			out.Reset()
+			r := httptest.NewRequest(http.MethodGet, "http://example.test/private?token=redact", nil)
+			r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, tc.local))
+			r.RemoteAddr = tc.remote
+			r.Header.Set(loginHeader, tc.login)
+			a.ServeHTTP(httptest.NewRecorder(), r)
+			want := fmt.Sprintf("level=debug event=access_decision allowed=%t reason=%s\n", tc.reason == "allowed", tc.reason)
+			if out.String() != want {
+				t.Fatalf("decision log should contain only the fixed fields: %q", out.String())
+			}
+		})
+	}
+}
+
+func FuzzValidLogin(f *testing.F) {
+	shape := regexp.MustCompile(`\A[A-Za-z0-9@._+\-]{1,254}\z`)
+	for _, input := range []string{"", "alice+ops@example.test", "not an account", strings.Repeat("a", 254), strings.Repeat("a", 255)} {
+		f.Add(input)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		if validLogin(input) != shape.MatchString(input) {
+			t.Fatal("login validation disagrees with the documented byte grammar")
+		}
+	})
 }
