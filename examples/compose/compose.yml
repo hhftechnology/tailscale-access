@@ -1,0 +1,85 @@
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    environment:
+      TS_HOSTNAME: tailscale-access-demo
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    networks:
+      - egress
+      - backend
+
+  traefik:
+    image: traefik:v3.8.2
+    restart: unless-stopped
+    network_mode: service:tailscale
+    working_dir: /
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    depends_on:
+      - tailscale
+      - origin
+    volumes:
+      - type: bind
+        source: ./plugin
+        target: /plugins-local/src/github.com/hhftechnology/tailscale-access/v3
+        read_only: true
+        bind:
+          create_host_path: false
+    configs:
+      - source: traefik-static
+        target: /etc/traefik/traefik.yml
+      - source: traefik-dynamic
+        target: /etc/traefik/routes.yml
+
+  origin:
+    image: traefik/whoami:v1.11.0
+    restart: unless-stopped
+    networks:
+      - backend
+
+configs:
+  traefik-static:
+    content: |
+      entryPoints:
+        tailscale-serve:
+          address: "127.0.0.1:18080"
+      providers:
+        file:
+          filename: /etc/traefik/routes.yml
+      experimental:
+        localPlugins:
+          tailscale-access:
+            moduleName: github.com/hhftechnology/tailscale-access/v3
+  traefik-dynamic:
+    content: |
+      http:
+        routers:
+          private-app:
+            rule: 'PathPrefix(`/`)'
+            entryPoints: [tailscale-serve]
+            middlewares: [allow-tailnet-users]
+            service: private-app
+        middlewares:
+          allow-tailnet-users:
+            plugin:
+              tailscale-access:
+                serveListener: "127.0.0.1:18080"
+                allowedUsers:
+                  - "${TAILSCALE_LOGIN:?set TAILSCALE_LOGIN to your exact account login}"
+        services:
+          private-app:
+            loadBalancer:
+              servers:
+                - url: "http://origin:80"
+
+networks:
+  egress: {}
+  backend:
+    internal: true
+
+volumes:
+  tailscale-state: {}

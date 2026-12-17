@@ -20,6 +20,176 @@ Tailscale Access restricts a Traefik route to explicitly allowed Tailscale accou
 - Use a human account that Serve identifies. Tagged devices, Funnel callers and any request without a single recognized account login are denied.
 - The developer branch can be evaluated with a local plugin. Do not use a catalog version until its new tag and clean remote installation are verified.
 
+## Complete Docker Compose walkthrough
+
+This standalone example starts a dedicated Tailscale Serve node, Traefik, and a disposable `whoami` app. No container publishes a host port. Tailscale and Traefik share one network namespace so Serve can reach Traefik at `127.0.0.1:18080`. The demo app lives on a separate internal Docker network with no direct tailnet or host listener. Keep other containers off both networks and do not use this node for Funnel or other workloads.
+
+```text
+Tailnet client → HTTPS (Tailscale Serve)
+              → HTTP (127.0.0.1:18080, same namespace)
+              → Traefik + Tailscale Access allowlist
+              → HTTP (origin:80, internal Docker network)
+```
+
+**Prerequisites:** Docker with [Compose v2.23.1 or newer](https://docs.docker.com/reference/compose-file/configs/) for inline configs, a tailnet with [MagicDNS and HTTPS certificates enabled](https://tailscale.com/docs/how-to/set-up-https-certificates), and a human account with permission to enroll the node. Your [tailnet grants](https://tailscale.com/docs/features/access-control/grants) need to allow the intended clients to reach this node on HTTPS. The plugin checks the exact login that Serve provides in addition to those grants.
+
+### 1. Get the reviewed plugin source
+
+Use the v3 source, not the old v2 tag. This example loads the local plugin and does not depend on catalog indexing. For a deployment, check out the exact v3 tag or commit you reviewed before copying the files.
+
+```sh
+git clone --branch dev https://github.com/hhftechnology/tailscale-access.git
+cd tailscale-access
+# If deploying a reviewed tag or commit, check it out here first.
+mkdir -p examples/compose/plugin/.assets
+cp go.mod .traefik.yml tailscale-access.go examples/compose/plugin/
+cp .assets/icon.png examples/compose/plugin/.assets/
+cd examples/compose
+```
+
+The commands copy only the files Traefik needs, not your repository metadata or environment files.
+
+### 2. Review the Compose file
+
+The complete [`examples/compose/compose.yml`](examples/compose/compose.yml) is included below. It contains both Traefik configurations; no other YAML file is required. Set `TAILSCALE_LOGIN` to the exact, case-sensitive account login shown by Tailscale, not the account's display name.
+
+```yaml
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    environment:
+      TS_HOSTNAME: tailscale-access-demo
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    networks:
+      - egress
+      - backend
+
+  traefik:
+    image: traefik:v3.8.2
+    restart: unless-stopped
+    network_mode: service:tailscale
+    working_dir: /
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    depends_on:
+      - tailscale
+      - origin
+    volumes:
+      - type: bind
+        source: ./plugin
+        target: /plugins-local/src/github.com/hhftechnology/tailscale-access/v3
+        read_only: true
+        bind:
+          create_host_path: false
+    configs:
+      - source: traefik-static
+        target: /etc/traefik/traefik.yml
+      - source: traefik-dynamic
+        target: /etc/traefik/routes.yml
+
+  origin:
+    image: traefik/whoami:v1.11.0
+    restart: unless-stopped
+    networks:
+      - backend
+
+configs:
+  traefik-static:
+    content: |
+      entryPoints:
+        tailscale-serve:
+          address: "127.0.0.1:18080"
+      providers:
+        file:
+          filename: /etc/traefik/routes.yml
+      experimental:
+        localPlugins:
+          tailscale-access:
+            moduleName: github.com/hhftechnology/tailscale-access/v3
+  traefik-dynamic:
+    content: |
+      http:
+        routers:
+          private-app:
+            rule: 'PathPrefix(`/`)'
+            entryPoints: [tailscale-serve]
+            middlewares: [allow-tailnet-users]
+            service: private-app
+        middlewares:
+          allow-tailnet-users:
+            plugin:
+              tailscale-access:
+                serveListener: "127.0.0.1:18080"
+                allowedUsers:
+                  - "${TAILSCALE_LOGIN:?set TAILSCALE_LOGIN to your exact account login}"
+        services:
+          private-app:
+            loadBalancer:
+              servers:
+                - url: "http://origin:80"
+
+networks:
+  egress: {}
+  backend:
+    internal: true
+
+volumes:
+  tailscale-state: {}
+```
+
+### 3. Start the stack and sign in to Tailscale
+
+```sh
+export TAILSCALE_LOGIN='alice@example.test'  # Replace with your exact login.
+docker compose config --quiet
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100 tailscale
+```
+
+On the first start, open the sign-in URL printed by the Tailscale container and complete enrollment in the intended tailnet. If your tailnet requires device approval, approve this node before continuing. No auth key is needed for this interactive flow. Keep the Tailscale state volume private; it preserves the node's identity across restarts.
+
+```sh
+docker compose exec tailscale tailscale status
+docker compose logs --tail=50 traefik
+```
+
+Wait until `tailscale status` shows the node signed in. If Traefik reports a plugin load error, check that the three plugin files and icon were copied from the reviewed v3 checkout.
+
+### 4. Enable tailnet-only HTTPS
+
+```sh
+docker compose exec tailscale tailscale serve --bg http://127.0.0.1:18080
+docker compose exec tailscale tailscale serve status
+```
+
+If Tailscale asks you to enable HTTPS/Serve, follow the setup link it prints and rerun the command. Open the exact HTTPS URL from `serve status` on a device signed in to the tailnet. Use [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve), not Funnel, and do not publish ports to make the example reachable.
+
+### 5. Verify access and make changes safely
+
+| Test from the client | Expected result |
+| --- | --- |
+| An allowlisted human account that can reach the node | HTTP 200 with the demo app response |
+| Another human account that can reach the node but is not on the allowlist | HTTP 403 |
+| A device outside the tailnet | No connection to the Serve URL |
+| Host or LAN access to Traefik or the origin | No published port for either service |
+
+If the allowed account gets 403, check the exact login, that Serve points to `http://127.0.0.1:18080`, and that the client is a human account, not a tagged device. For a short diagnostic session set `debugDecisionLogs: true` next to `serveListener` in the inline config, run `docker compose up -d --force-recreate traefik`, then read `docker compose logs traefik`. Turn it off after diagnosis. If you change `TAILSCALE_LOGIN`, recreate just Traefik the same way. If you recreate the **Tailscale** container, recreate Traefik as well so it joins the new network namespace.
+
+To stop the demo and keep its node state:
+
+```sh
+docker compose down
+```
+
+When retiring the demo permanently, remove the test node from the Tailscale admin console. Delete its state volume only if you no longer need that node identity. Before adapting this example to a real app, confirm the origin has no direct host, LAN or tailnet route, or protect any such route independently.
+
+## Manual setup for an existing Traefik deployment
+
 ## 1. Configure Traefik's static settings
 
 Use the same port in all three places below: Traefik's entrypoint, the middleware policy, and Tailscale Serve. Use explicit IPv4 loopback, not `localhost`, an all-interface address, or a container port mapping. Merge these keys into your existing static configuration rather than replacing unrelated entrypoints.
