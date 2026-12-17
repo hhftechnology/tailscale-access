@@ -41,6 +41,7 @@ jobs:
         run: |
           for script in scripts/*.sh; do bash -n "$script"; done
           bash scripts/test-release-plan.sh
+          bash scripts/test-publish-release.sh
       - name: Format, vet, race and coverage
         run: |
           make
@@ -110,17 +111,9 @@ jobs:
             exit 0
           fi
           tag="$(python3 scripts/release-plan.py "$RELEASE_SERIES" "$GITHUB_SHA")"
-          args=()
-          if git show-ref --verify --quiet "refs/tags/$tag"; then
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "$tag already has a release; no changes."
-              exit 0
-            fi
-            args+=(--verify-tag)
-          fi
           notes="$RUNNER_TEMP/release-notes.md"
           cat > "$notes" <<'NOTES'
           Tailscale Access v3 requires a dedicated localhost Tailscale Serve listener and an explicit login allowlist. Keep the listener and origin private. Follow the README before upgrading from v2; old settings and cookies are not accepted.
           NOTES
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$tag" --generate-notes --notes-file "$notes" "${args[@]}"
+          bash scripts/publish-release.sh "$GITHUB_REPOSITORY" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$tag" "$GITHUB_SHA" "$notes"
